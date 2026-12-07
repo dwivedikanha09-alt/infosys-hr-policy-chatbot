@@ -1,0 +1,15 @@
+groq
+rich
+python-dotenv
+langchain-groq
+langchain
+langchain-mistralai
+langchain_classic
+langchain_tavily
+langchain-community
+pypdf
+langchain-text-splitters
+langchain-huggingface 
+sentence-transformers
+langchain-chroma
+streamlit
