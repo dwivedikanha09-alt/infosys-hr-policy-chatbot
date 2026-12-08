@@ -2,14 +2,13 @@
 from dotenv import load_dotenv
 load_dotenv()
 
-import os
+import re
 import streamlit as st
+
+from rank_bm25 import BM25Okapi
 
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-
-from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_chroma import Chroma
 
 from langchain.chat_models import init_chat_model
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
@@ -17,53 +16,43 @@ from langchain_core.output_parsers import StrOutputParser
 from langchain_core.messages import HumanMessage, AIMessage
 
 
-DB_DIR = "./chroma_db"
-COLLECTION_NAME = "infosys_hr_policy"
+PDF_PATH = "data/infosys_hr_policy.pdf"
 
 
 st.set_page_config(
     page_title="Infosys HR Assistant",
-    page_icon="💼",
-    layout="centered"
+    page_icon="💼"
 )
 
 st.title("💼 Infosys HR Policy Assistant")
 st.caption("Ask questions about Infosys policies and workplace guidelines.")
 
 
+# Convert text into tokens
+def tokenize(text):
+    return re.findall(r"\b\w+\b", text.lower())
+
+
+# Load PDF and initialize chatbot
 @st.cache_resource
 def load_chatbot():
 
-    embeddingModel = HuggingFaceEmbeddings(
-        model_name="sentence-transformers/all-MiniLM-L6-v2"
+    loader = PyPDFLoader(PDF_PATH)
+    docs = loader.load()
+
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=500,
+        chunk_overlap=50
     )
 
-    if not os.path.exists(DB_DIR):
+    doc_chunks = splitter.split_documents(docs)
 
-        loader = PyPDFLoader("data/infosys_hr_policy.pdf")
-        docs = loader.load()
+    corpus = [
+        tokenize(doc.page_content)
+        for doc in doc_chunks
+    ]
 
-        splitter = RecursiveCharacterTextSplitter(
-            chunk_size=500,
-            chunk_overlap=50
-        )
-
-        doc_chunks = splitter.split_documents(docs)
-
-        vector_store = Chroma.from_documents(
-            documents=doc_chunks,
-            embedding=embeddingModel,
-            persist_directory=DB_DIR,
-            collection_name=COLLECTION_NAME
-        )
-
-    else:
-
-        vector_store = Chroma(
-            persist_directory=DB_DIR,
-            embedding_function=embeddingModel,
-            collection_name=COLLECTION_NAME
-        )
+    bm25 = BM25Okapi(corpus)
 
     model = init_chat_model("groq:openai/gpt-oss-20b")
 
@@ -83,6 +72,7 @@ def load_chatbot():
         'I cannot find the answer in the provided documents.'
 
         Do not invent company policy information.
+
         Remember previous conversations and understand follow-up questions.
         Keep answers clear and helpful.
         """),
@@ -95,33 +85,36 @@ def load_chatbot():
 
     rag_chain = rag_prompt | model | StrOutputParser()
 
-    return vector_store, rag_chain
+    return doc_chunks, bm25, rag_chain
 
 
 with st.spinner("Loading Infosys HR Assistant..."):
-    vector_store, rag_chain = load_chatbot()
+    doc_chunks, bm25, rag_chain = load_chatbot()
 
 
+# Initialize chat history
 if "chat_history" not in st.session_state:
     st.session_state.chat_history = []
-
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
 
+# Clear chat
 if st.sidebar.button("Clear Chat"):
     st.session_state.messages = []
     st.session_state.chat_history = []
     st.rerun()
 
 
+# Display previous messages
 for message in st.session_state.messages:
 
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
 
 
+# User input
 user_question = st.chat_input("Ask your HR policy question...")
 
 
@@ -140,14 +133,40 @@ if user_question:
 
         with st.spinner("Thinking..."):
 
-            retrieved_docs = vector_store.similarity_search(
-                query=user_question,
-                k=3
-            )
+            greetings = [
+                "hi", "hello", "hey", "good morning",
+                "good evening", "good afternoon",
+                "thank you", "thanks", "bye"
+            ]
 
-            context_text = "\n\n".join([
-                doc.page_content for doc in retrieved_docs
-            ])
+            is_greeting = user_question.lower().strip() in greetings
+
+            if is_greeting:
+                context_text = ""
+
+            else:
+
+                previous_questions = [
+                    message.content
+                    for message in st.session_state.chat_history
+                    if isinstance(message, HumanMessage)
+                ]
+
+                retrieval_query = " ".join(
+                    previous_questions[-1:] + [user_question]
+                )
+
+                retrieved_docs = bm25.get_top_n(
+                    tokenize(retrieval_query),
+                    doc_chunks,
+                    n=3
+                )
+
+                context_text = "\n\n".join([
+                    doc.page_content
+                    for doc in retrieved_docs
+                ])
+
 
             response = rag_chain.invoke({
 
@@ -160,11 +179,11 @@ if user_question:
             st.markdown(response)
 
 
+    # Save messages
     st.session_state.messages.append({
         "role": "assistant",
         "content": response
     })
-
 
     st.session_state.chat_history.append(
         HumanMessage(content=user_question)
